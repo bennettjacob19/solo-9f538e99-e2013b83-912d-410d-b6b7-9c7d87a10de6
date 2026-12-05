@@ -45,12 +45,9 @@ async def index():
 # ---- 路由表 ----
 @app.get("/routes", tags=["routes"], summary="查看正式表、有效表（含在途试改）与试改状态")
 async def get_routes():
-    manager.refresh()
-    return {
-        "committed": [r.__dict__ for r in manager.committed.routes()],
-        "effective": [r.__dict__ for r in manager.effective_table().routes()],
-        "trial": manager.current_trial_view(),
-    }
+    # 单一同步快照：到期裁决与三张视图在同一临界区内完成，
+    # 正式表/有效表/试改状态对应同一时点（跨截止点时为撤回后的一致状态）。
+    return manager.routes_snapshot()
 
 
 @app.post("/routes", tags=["routes"], summary="正式改动一个前缀（与在途试改相交则暂缓）")

@@ -7,13 +7,23 @@
 - 探测发出后若目标改走别的路由（匹配前缀或下一跳变化），旧回包作废。
 - 等待确认期间可正式改动其他前缀：与在途试改不相交的照常生效，相交的暂缓
   （返回 409，可稍后重提）。
+
+计时约定（防主机校时跳变）：
+- 试改窗口的截止时刻、剩余秒数、回包是否“截止前收到”一律以单调时钟
+  （``time.monotonic``，不受 settimeofday/校时拨快拨慢影响）的实际经过时间
+  为准；``started_at``/``deadline``/``finished_at`` 等 UTC 字段仅作记录与展示，
+  仍按原墙钟语义保留。
+- 到期撤回由后台监视器按单调剩余时间调度，并有每次交互的惰性裁决兜底，
+  因此即使没有任何请求，到期也会自动撤回。
 """
 from __future__ import annotations
 
 import asyncio
 import ipaddress
 import os
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
@@ -48,12 +58,27 @@ class Trial:
     prefix: ipaddress.IPv4Network
     old_endpoint: str
     new_endpoint: str
-    started_at: datetime
-    deadline: datetime
+    started_at: datetime  # 原始 UTC 墙钟字段（记录/展示用，不参与截止裁决）
+    deadline: datetime  # 原始 UTC 截止字段（started_at + confirm_seconds）
+    started_mono: float  # 单调时钟起点：实际经过时间的唯一基准
+    deadline_mono: float  # 单调时钟截止：started_mono + confirm_seconds
     status: str = "pending"  # pending / confirmed / rolled_back
     reason: str = ""
     confirmed_by: str | None = None  # 确认它的探测 token
     finished_at: datetime | None = None
+
+    def remaining(self, mono_now: float) -> float:
+        """按实际经过时间计算的剩余秒数（不小于 0）。"""
+        if self.status != "pending":
+            return 0.0
+        return max(0.0, self.deadline_mono - mono_now)
+
+    def is_due(self, mono_now: float) -> bool:
+        return self.status == "pending" and mono_now >= self.deadline_mono
+
+    def reply_before_deadline(self, mono_now: float) -> bool:
+        """合格回包是否在截止前到达（严格早于截止点）。"""
+        return self.status == "pending" and mono_now < self.deadline_mono
 
 
 @dataclass
@@ -70,7 +95,11 @@ class Probe:
 
 
 class DrillManager:
-    def __init__(self):
+    def __init__(self, monotonic: Callable[[], float] | None = None):
+        # 单调时钟：试改窗口/剩余秒数/截止裁决只认它，主机校时跳变不影响。
+        # 可注入假时钟用于测试；默认在每次读取时取 time.monotonic（模块属性
+        # 查找，事后 patch time.monotonic 也能生效），与事件循环时钟同源。
+        self._monotonic_clock: Callable[[], float] | None = monotonic
         bind_host = os.environ.get("ECHO_BIND_HOST", "0.0.0.0")
         self.dest_host = os.environ.get("ECHO_DEST_HOST", "127.0.0.1")
         self.endpoints: dict[str, EchoEndpoint] = {
@@ -108,19 +137,28 @@ class DrillManager:
     def match(self, target: ipaddress.IPv4Address) -> Route | None:
         return self.effective_table().match(target)
 
-    # ---- 时限 ----
+    # ---- 时限（一律按单调时钟的实际经过时间） ----
+    def _mono(self) -> float:
+        """单调当前时间；默认 time.monotonic，可由构造参数注入假时钟。"""
+        if self._monotonic_clock is not None:
+            return self._monotonic_clock()
+        return time.monotonic()
+
     def refresh(self) -> None:
         """惰性到期检查：每次外部交互前调用。"""
         self._expire_if_due()
 
     def _expire_if_due(self) -> None:
         t = self.trial
-        if t is not None and t.status == "pending" and _now() >= t.deadline:
+        if t is not None and t.is_due(self._mono()):
             self._finish_trial(t, "rolled_back", "deadline_exceeded")
 
     async def _expiry_watcher(self, trial: Trial) -> None:
+        """后台到期撤回：按单调剩余时间调度，校时拨快/拨慢都不改变真实窗口。"""
         try:
-            await asyncio.sleep(max(0.0, (trial.deadline - _now()).total_seconds()))
+            delay = max(0.0, trial.deadline_mono - self._mono())
+            if delay > 0:
+                await asyncio.sleep(delay)
             self._expire_if_due()
         except asyncio.CancelledError:
             pass
@@ -157,13 +195,17 @@ class DrillManager:
             raise DrillError(404, f"前缀 {net} 不在正式路由表中，只能试改已有前缀")
         if current == new_endpoint:
             raise DrillError(400, f"{net} 现网下一跳已是 {new_endpoint}，无需试改")
+        started_utc = _now()
+        started_mono = self._mono()
         t = Trial(
             id=uuid.uuid4().hex[:12],
             prefix=net,
             old_endpoint=current,
             new_endpoint=new_endpoint,
-            started_at=_now(),
-            deadline=_now() + timedelta(seconds=confirm_seconds),
+            started_at=started_utc,
+            deadline=started_utc + timedelta(seconds=confirm_seconds),
+            started_mono=started_mono,
+            deadline_mono=started_mono + confirm_seconds,
         )
         self.trial = t
         self._expiry_task = asyncio.create_task(self._expiry_watcher(t))
@@ -250,9 +292,11 @@ class DrillManager:
         p.status = "confirmed"
         p.detail = f"回包来自 {p.replied_from}，路由未变"
         t = self.trial
+        # 只有“截止前（按单调实际经过时间）收到的、经本次试改路由的合格回包”
+        # 才能把试改写入正式表；校时回拨导致的过期试改绝不允许被迟到回包确认。
         if (
             t is not None
-            and t.status == "pending"
+            and t.reply_before_deadline(self._mono())
             and p.matched_prefix == str(t.prefix)
             and p.endpoint == t.new_endpoint
         ):
@@ -271,12 +315,28 @@ class DrillManager:
             "reason": t.reason,
             "started_at": t.started_at.isoformat(),
             "deadline": t.deadline.isoformat(),
-            "remaining_seconds": (
-                max(0.0, (t.deadline - _now()).total_seconds())
-                if t.status == "pending" else 0.0
-            ),
+            # 剩余秒数按单调时钟的实际经过时间计算，不受主机校时跳变影响
+            "remaining_seconds": round(t.remaining(self._mono()), 3),
+            "confirm_seconds": max(0, round(t.deadline_mono - t.started_mono)),
             "confirmed_by": t.confirmed_by,
             "finished_at": t.finished_at.isoformat() if t.finished_at else None,
+        }
+
+    def routes_snapshot(self) -> dict:
+        """``GET /routes`` 的同一时点快照。
+
+        整个派生过程是同步临界区（中间无 await）：先做一次到期裁决，再从裁决后
+        的同一状态依次生成正式表、有效表与试改视图，后台到期任务不可能在三者
+        之间插入，因此三者严格对应同一时点。若请求处理恰好跨过截止点，这里走
+        “撤回后重取”的语义——返回的是到期撤回之后的一致状态（有效表已去掉
+        试改叠加、trial 为 null、正式表未被污染）。
+        """
+        self._expire_if_due()
+        return {
+            "as_of": _now().isoformat(),
+            "committed": [r.__dict__ for r in self.committed.routes()],
+            "effective": [r.__dict__ for r in self.effective_table().routes()],
+            "trial": self.trial_view(self.trial) if self.trial is not None else None,
         }
 
     def probe_view(self, p: Probe) -> dict:
